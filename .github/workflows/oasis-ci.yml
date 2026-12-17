@@ -1,0 +1,91 @@
+name: OASIS CI/CD
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  oasis-ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OASIS_API_URL: ${{ secrets.OASIS_API_URL }}
+      OASIS_API_TOKEN: ${{ secrets.OASIS_API_TOKEN }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          if [ -f pyproject.toml ]; then pip install -e .; fi
+
+      - name: Run linting
+        if: hashFiles('.github/oasis-lint.txt') != ''
+        run: cat .github/oasis-lint.txt | sh
+
+      - name: Run unit tests
+        if: hashFiles('pytest.ini', 'pyproject.toml', 'tests/**') != ''
+        run: python -m pytest -q --junitxml=oasis-test-results.xml
+
+      - name: Identify changed source files
+        id: changed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${ github.event_name }" = "pull_request" ]; then
+            git diff --name-only "${ github.event.pull_request.base.sha }" "${ github.sha }"               > oasis-changed-files.txt
+          else
+            BEFORE="${ github.event.before }"
+            if [ -z "$BEFORE" ] || [[ "$BEFORE" =~ ^0+$ ]]; then
+              git diff-tree --no-commit-id --name-only -r "${ github.sha }"                 > oasis-changed-files.txt
+            else
+              git diff --name-only "$BEFORE" "${ github.sha }"                 > oasis-changed-files.txt
+            fi
+          fi
+          grep -Ev '(^|/)(node_modules|vendor|dist|build|target|\.git)(/|$)|(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$|\.(png|jpg|jpeg|gif|svg|pdf|zip|tar|gz|ico|so|dll|exe)$'             oasis-changed-files.txt > oasis-changed-source.txt || true
+          echo "count=$(wc -l < oasis-changed-source.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload CI report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oasis-ci-report-${{ github.sha }}
+          path: |
+            oasis-test-results.xml
+            oasis-changed-source.txt
+          if-no-files-found: ignore
+
+      - name: Send analysis request to OASIS
+        if: success() && steps.changed.outputs.count != '0'
+        env:
+          REPOSITORY_URL: https://github.com/itsmeumaima/oasis_test_repo
+        run: |
+          test -n "$OASIS_API_URL" || { echo "OASIS_API_URL is not configured" >&2; exit 1; }
+          test -n "$OASIS_API_TOKEN" || { echo "OASIS_API_TOKEN is not configured" >&2; exit 1; }
+          CHANGED_FILES=$(python -c 'import json,sys; print(json.dumps([x.strip() for x in open("oasis-changed-source.txt") if x.strip()]))')
+          curl --fail --silent --show-error             -H "Authorization: Bearer $OASIS_API_TOKEN"             -H "Content-Type: application/json"             -X POST "$OASIS_API_URL/api/ci/analyze"             -d "{\"repository_url\":\"$REPOSITORY_URL\",\"owner\":\"itsmeumaima\",\"branch\":\"${{ github.head_ref || github.ref_name }}\",\"commit_sha\":\"${{ github.sha }}\",\"changed_files\":$CHANGED_FILES,\"workflow_run_id\":\"${{ github.run_id }}\",\"project_context\":{\"main_language\":\"Python\",\"framework\":\"Not detected\",\"testing_framework\":\"Pytest\",\"dependency_manager\":\"pip\"}}"
+
+      - name: Check asynchronous developer decision
+        if: success() && steps.changed.outputs.count != '0'
+        run: |
+          echo "OASIS analysis is available on the dashboard."
+          echo "This workflow does not wait for a developer decision."
+          echo "Choose Skip Optimization or Optimize with OASIS in OASIS."
+
+      - name: Optimization placeholder
+        if: success() && false
+        run: echo "Optimization runs are triggered asynchronously from the OASIS dashboard."
