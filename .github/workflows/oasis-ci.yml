@@ -1,3 +1,4 @@
+
 name: OASIS CI/CD
 
 on:
@@ -12,53 +13,99 @@ jobs:
   oasis-ci:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+
     env:
       OASIS_API_URL: ${{ secrets.OASIS_API_URL }}
       OASIS_API_TOKEN: ${{ secrets.OASIS_API_TOKEN }}
 
     steps:
+      # 1. Checkout repository
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      # 2. Setup Python
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
+      # 3. Install dependencies
       - name: Install Python dependencies
+        shell: bash
         run: |
-          python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          if [ -f pyproject.toml ]; then pip install -e .; fi
+          set -euo pipefail
 
+          python -m pip install --upgrade pip
+
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+
+          if [ -f pyproject.toml ]; then
+            pip install -e .
+          fi
+
+      # 4. Run linting
       - name: Run linting
         if: hashFiles('.github/oasis-lint.txt') != ''
-        run: cat .github/oasis-lint.txt | sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh .github/oasis-lint.txt
 
+      # 5. Run unit tests
       - name: Run unit tests
         if: hashFiles('pytest.ini', 'pyproject.toml', 'tests/**') != ''
-        run: python -m pytest -q --junitxml=oasis-test-results.xml
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pytest -q --junitxml=oasis-test-results.xml
 
+      # 6. Identify changed source files
       - name: Identify changed source files
         id: changed
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${ github.event_name }" = "pull_request" ]; then
-            git diff --name-only "${ github.event.pull_request.base.sha }" "${ github.sha }"               > oasis-changed-files.txt
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+
+            git diff --name-only \
+              "${{ github.event.pull_request.base.sha }}" \
+              "${{ github.sha }}" > oasis-changed-files.txt
+
           else
-            BEFORE="${ github.event.before }"
+
+            BEFORE="${{ github.event.before }}"
+
             if [ -z "$BEFORE" ] || [[ "$BEFORE" =~ ^0+$ ]]; then
-              git diff-tree --no-commit-id --name-only -r "${ github.sha }"                 > oasis-changed-files.txt
+
+              git diff-tree --no-commit-id --name-only -r \
+                "${{ github.sha }}" > oasis-changed-files.txt
+
             else
-              git diff --name-only "$BEFORE" "${ github.sha }"                 > oasis-changed-files.txt
+
+              git diff --name-only "$BEFORE" \
+                "${{ github.sha }}" > oasis-changed-files.txt
+
             fi
           fi
-          grep -Ev '(^|/)(node_modules|vendor|dist|build|target|\.git)(/|$)|(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$|\.(png|jpg|jpeg|gif|svg|pdf|zip|tar|gz|ico|so|dll|exe)$'             oasis-changed-files.txt > oasis-changed-source.txt || true
-          echo "count=$(wc -l < oasis-changed-source.txt)" >> "$GITHUB_OUTPUT"
 
+          # Exclude generated files, dependencies and binary files
+          grep -Ev \
+            '(^|/)(node_modules|vendor|dist|build|target|\.git)(/|$)|(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$|\.(png|jpg|jpeg|gif|svg|pdf|zip|tar|gz|ico|so|dll|exe)$' \
+            oasis-changed-files.txt > oasis-changed-source.txt || true
+
+          COUNT=$(grep -c . oasis-changed-source.txt || true)
+
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+
+          echo "Changed source files:"
+          cat oasis-changed-source.txt
+
+      # 7. Upload CI reports
       - name: Upload CI report
         if: always()
         uses: actions/upload-artifact@v4
@@ -67,26 +114,114 @@ jobs:
           path: |
             oasis-test-results.xml
             oasis-changed-source.txt
+            oasis-changed-files.txt
           if-no-files-found: ignore
 
+      # 8. Send analysis request to OASIS
       - name: Send analysis request to OASIS
         if: success() && steps.changed.outputs.count != '0'
-        env:
-          REPOSITORY_URL: https://github.com/itsmeumaima/oasis_test_repo
-        run: |
-          test -n "$OASIS_API_URL" || { echo "OASIS_API_URL is not configured" >&2; exit 1; }
-          test -n "$OASIS_API_TOKEN" || { echo "OASIS_API_TOKEN is not configured" >&2; exit 1; }
-          CHANGED_FILES=$(python -c 'import json,sys; print(json.dumps([x.strip() for x in open("oasis-changed-source.txt") if x.strip()]))')
-          curl --fail --silent --show-error             -H "Authorization: Bearer $OASIS_API_TOKEN"             -H "Content-Type: application/json"             -X POST "$OASIS_API_URL/api/ci/analyze"             -d "{\"repository_url\":\"$REPOSITORY_URL\",\"owner\":\"itsmeumaima\",\"branch\":\"${{ github.head_ref || github.ref_name }}\",\"commit_sha\":\"${{ github.sha }}\",\"changed_files\":$CHANGED_FILES,\"workflow_run_id\":\"${{ github.run_id }}\",\"project_context\":{\"main_language\":\"Python\",\"framework\":\"Not detected\",\"testing_framework\":\"Pytest\",\"dependency_manager\":\"pip\"}}"
+        shell: bash
 
+        env:
+          REPOSITORY: ${{ github.repository }}
+          GITHUB_BRANCH: ${{ github.head_ref || github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          WORKFLOW_RUN_ID: ${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+
+        run: |
+          set -euo pipefail
+
+          if [ -z "$OASIS_API_URL" ]; then
+            echo "ERROR: OASIS_API_URL secret is missing."
+            exit 1
+          fi
+
+          API_URL="${OASIS_API_URL%/}"
+
+          echo "Preparing OASIS analysis request..."
+
+          # Build valid JSON without shell-escaping problems
+          python - <<'PY'
+          import json
+          import os
+
+          with open("oasis-changed-source.txt", encoding="utf-8") as f:
+              changed_files = [
+                  line.strip()
+                  for line in f
+                  if line.strip()
+              ]
+
+          repository = os.environ["REPOSITORY"]
+
+          payload = {
+              "repository_url": (
+                  f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{repository}"
+              ),
+              "owner": repository.split("/")[0],
+              "branch": os.environ["GITHUB_BRANCH"],
+              "commit_sha": os.environ["COMMIT_SHA"],
+              "changed_files": changed_files,
+              "workflow_run_id": os.environ["WORKFLOW_RUN_ID"],
+              "project_context": {
+                  "main_language": "Python",
+                  "framework": "Not detected",
+                  "testing_framework": "Pytest",
+                  "dependency_manager": "pip"
+              }
+          }
+
+          with open("oasis-analysis-request.json", "w", encoding="utf-8") as f:
+              json.dump(payload, f, indent=2)
+
+          print("Repository:", repository)
+          print("Changed files:", len(changed_files))
+          print("Event:", os.environ["EVENT_NAME"])
+          PY
+
+          # Send request to the OASIS backend
+          CURL_ARGS=(
+            --fail-with-body
+            --silent
+            --show-error
+            --retry 2
+            --retry-delay 2
+            -H "Content-Type: application/json"
+            -X POST
+            "$API_URL/api/ci/analyze"
+            -d @oasis-analysis-request.json
+          )
+
+          # Add authentication only if a token is configured
+          if [ -n "${OASIS_API_TOKEN:-}" ]; then
+            CURL_ARGS+=(
+              -H "Authorization: Bearer $OASIS_API_TOKEN"
+            )
+          fi
+
+          echo "Sending request to OASIS..."
+
+          curl "${CURL_ARGS[@]}" \
+            -o oasis-analysis-response.json
+
+          echo "OASIS backend response:"
+          cat oasis-analysis-response.json
+
+      # 9. Display developer decision instructions
       - name: Check asynchronous developer decision
         if: success() && steps.changed.outputs.count != '0'
+        shell: bash
         run: |
-          echo "OASIS analysis is available on the dashboard."
-          echo "This workflow does not wait for a developer decision."
-          echo "Choose Skip Optimization or Optimize with OASIS in OASIS."
+          echo "OASIS analysis request completed."
+          echo "Open the OASIS dashboard."
+          echo "Review the analysis and select:"
+          echo "1. Skip Optimization"
+          echo "2. Optimize with OASIS"
 
+      # 10. Optimization placeholder
       - name: Optimization placeholder
         if: success() && false
-        run: echo "Optimization runs are triggered asynchronously from the OASIS dashboard."
-
+        run: |
+          echo "Optimization is triggered separately."
+          echo "OASIS will handle candidate generation and verification."
