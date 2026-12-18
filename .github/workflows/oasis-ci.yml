@@ -1,5 +1,5 @@
 
-name: OASIS CI/CD
+name: OASIS Interactive CI/CD
 
 on:
   push:
@@ -17,6 +17,8 @@ jobs:
     env:
       OASIS_API_URL: ${{ secrets.OASIS_API_URL }}
       OASIS_API_TOKEN: ${{ secrets.OASIS_API_TOKEN }}
+      OASIS_DASHBOARD_URL: ${{ secrets.OASIS_DASHBOARD_URL }}
+      OASIS_WAIT_TIMEOUT_SECONDS: ${{ secrets.OASIS_WAIT_TIMEOUT_SECONDS }}
 
     steps:
       # 1. Checkout repository
@@ -29,7 +31,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
 
       # 3. Install dependencies
       - name: Install Python dependencies
@@ -71,29 +73,21 @@ jobs:
           set -euo pipefail
 
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-
             git diff --name-only \
               "${{ github.event.pull_request.base.sha }}" \
               "${{ github.sha }}" > oasis-changed-files.txt
-
           else
-
             BEFORE="${{ github.event.before }}"
 
             if [ -z "$BEFORE" ] || [[ "$BEFORE" =~ ^0+$ ]]; then
-
               git diff-tree --no-commit-id --name-only -r \
                 "${{ github.sha }}" > oasis-changed-files.txt
-
             else
-
               git diff --name-only "$BEFORE" \
                 "${{ github.sha }}" > oasis-changed-files.txt
-
             fi
           fi
 
-          # Exclude generated files, dependencies and binary files
           grep -Ev \
             '(^|/)(node_modules|vendor|dist|build|target|\.git)(/|$)|(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$|\.(png|jpg|jpeg|gif|svg|pdf|zip|tar|gz|ico|so|dll|exe)$' \
             oasis-changed-files.txt > oasis-changed-source.txt || true
@@ -115,10 +109,13 @@ jobs:
             oasis-test-results.xml
             oasis-changed-source.txt
             oasis-changed-files.txt
+            oasis-analysis-response.json
+            oasis-pipeline-status.json
           if-no-files-found: ignore
 
-      # 8. Send analysis request to OASIS
+      # 8. Submit analysis to OASIS
       - name: Send analysis request to OASIS
+        id: analysis
         if: success() && steps.changed.outputs.count != '0'
         shell: bash
 
@@ -137,21 +134,19 @@ jobs:
             exit 1
           fi
 
+          if [ -z "$OASIS_API_TOKEN" ]; then
+            echo "ERROR: OASIS_API_TOKEN secret is missing."
+            exit 1
+          fi
+
           API_URL="${OASIS_API_URL%/}"
 
-          echo "Preparing OASIS analysis request..."
-
-          # Build valid JSON without shell-escaping problems
           python - <<'PY'
           import json
           import os
 
           with open("oasis-changed-source.txt", encoding="utf-8") as f:
-              changed_files = [
-                  line.strip()
-                  for line in f
-                  if line.strip()
-              ]
+              changed_files = [line.strip() for line in f if line.strip()]
 
           repository = os.environ["REPOSITORY"]
 
@@ -180,48 +175,180 @@ jobs:
           print("Event:", os.environ["EVENT_NAME"])
           PY
 
-          # Send request to the OASIS backend
-          CURL_ARGS=(
-            --fail-with-body
-            --silent
-            --show-error
-            --retry 2
-            --retry-delay 2
-            -H "Content-Type: application/json"
-            -X POST
-            "$API_URL/api/ci/analyze"
-            -d @oasis-analysis-request.json
-          )
+          echo "Sending analysis request to OASIS..."
 
-          # Add authentication only if a token is configured
-          if [ -n "${OASIS_API_TOKEN:-}" ]; then
-            CURL_ARGS+=(
-              -H "Authorization: Bearer $OASIS_API_TOKEN"
-            )
+          HTTP_CODE=$(curl \
+            --silent --show-error \
+            --retry 2 --retry-delay 2 \
+            -o oasis-analysis-response.json \
+            -w '%{http_code}' \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer $OASIS_API_TOKEN" \
+            -X POST "$API_URL/api/ci/analyze" \
+            -d @oasis-analysis-request.json)
+
+          echo "OASIS HTTP status: $HTTP_CODE"
+
+          if [[ "$HTTP_CODE" != 2* ]]; then
+            echo "Backend error response:"
+            cat oasis-analysis-response.json
+            exit 1
           fi
 
-          echo "Sending request to OASIS..."
+          python - <<'PY'
+          import json
+          import os
 
-          curl "${CURL_ARGS[@]}" \
-            -o oasis-analysis-response.json
+          with open("oasis-analysis-response.json", encoding="utf-8") as f:
+              data = json.load(f)
 
-          echo "OASIS backend response:"
-          cat oasis-analysis-response.json
+          pipeline_id = (
+              data.get("pipeline_id")
+              or data.get("run_id")
+              or data.get("id")
+          )
 
-      # 9. Display developer decision instructions
-      - name: Check asynchronous developer decision
+          dashboard_url = (
+              data.get("dashboard_url")
+              or data.get("url")
+              or ""
+          )
+
+          if not pipeline_id:
+              raise SystemExit(
+                  "ERROR: Analysis response did not include pipeline_id, run_id, or id. "
+                  "Update this workflow to match the backend response schema."
+              )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              print(f"pipeline_id={pipeline_id}", file=f)
+              print(f"dashboard_url={dashboard_url}", file=f)
+
+          print("Pipeline ID:", pipeline_id)
+          print("Dashboard URL:", dashboard_url)
+          PY
+
+      # 9. Publish dashboard link in GitHub Summary
+      - name: Publish OASIS dashboard link
         if: success() && steps.changed.outputs.count != '0'
         shell: bash
+        env:
+          DASHBOARD_URL: ${{ steps.analysis.outputs.dashboard_url }}
+          PIPELINE_ID: ${{ steps.analysis.outputs.pipeline_id }}
         run: |
-          echo "OASIS analysis request completed."
-          echo "Open the OASIS dashboard."
-          echo "Review the analysis and select:"
-          echo "1. Skip Optimization"
-          echo "2. Optimize with OASIS"
+          set -euo pipefail
 
-      # 10. Optimization placeholder
-      - name: Optimization placeholder
-        if: success() && false
+          if [ -z "$DASHBOARD_URL" ]; then
+            if [ -z "$OASIS_DASHBOARD_URL" ]; then
+              echo "ERROR: Dashboard URL is missing."
+              exit 1
+            fi
+
+            DASHBOARD_URL="${OASIS_DASHBOARD_URL%/}/ci/pipeline/$PIPELINE_ID"
+          fi
+
+          {
+            echo "# OASIS Interactive CI/CD"
+            echo
+            echo "Repository: $GITHUB_REPOSITORY"
+            echo
+            echo "Commit: $GITHUB_SHA"
+            echo
+            echo "Pipeline ID: $PIPELINE_ID"
+            echo
+            echo "## Open OASIS Dashboard"
+            echo
+            echo "[Review analysis and make your decision]($DASHBOARD_URL)"
+            echo
+            echo "## Developer Actions"
+            echo
+            echo "- Review energy smells and code findings."
+            echo "- Choose Skip Optimization or Optimize with OASIS."
+            echo "- The workflow waits for the pipeline to reach a terminal state."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Dashboard: $DASHBOARD_URL"
+
+      # 10. Wait for developer decision and pipeline completion
+      - name: Wait for OASIS pipeline completion
+        if: success() && steps.changed.outputs.count != '0'
+        shell: bash
+        env:
+          PIPELINE_ID: ${{ steps.analysis.outputs.pipeline_id }}
         run: |
-          echo "Optimization is triggered separately."
-          echo "OASIS will handle candidate generation and verification."
+          set -euo pipefail
+
+          API_URL="${OASIS_API_URL%/}"
+
+          WAIT_TIMEOUT="${OASIS_WAIT_TIMEOUT_SECONDS:-900}"
+
+          if ! [[ "$WAIT_TIMEOUT" =~ ^[0-9]+$ ]] || [ "$WAIT_TIMEOUT" -lt 1 ]; then
+            echo "ERROR: Invalid OASIS_WAIT_TIMEOUT_SECONDS."
+            exit 1
+          fi
+
+          START_TIME=$(date +%s)
+
+          echo "Waiting for developer decision..."
+          echo "Pipeline ID: $PIPELINE_ID"
+          echo "Timeout: $WAIT_TIMEOUT seconds"
+
+          while true; do
+
+            ELAPSED=$(( $(date +%s) - START_TIME ))
+
+            if [ "$ELAPSED" -ge "$WAIT_TIMEOUT" ]; then
+              echo "ERROR: OASIS developer decision timed out."
+              echo "No optimization was automatically approved."
+              exit 124
+            fi
+
+            HTTP_CODE=$(curl \
+              --silent --show-error \
+              --retry 2 --retry-delay 2 \
+              -o oasis-pipeline-status.json \
+              -w '%{http_code}' \
+              -H "Authorization: Bearer $OASIS_API_TOKEN" \
+              "$API_URL/api/ci/pipeline/$PIPELINE_ID")
+
+            if [[ "$HTTP_CODE" != 2* ]]; then
+              echo "Status request failed with HTTP $HTTP_CODE"
+              cat oasis-pipeline-status.json
+              exit 1
+            fi
+
+            STATUS=$(python -c \
+              "import json; print(json.load(open('oasis-pipeline-status.json')).get('status', '').upper())")
+
+            echo "Pipeline status: $STATUS"
+
+            case "$STATUS" in
+
+              AWAITING_DEVELOPER_DECISION|PENDING_DECISION)
+                echo "Waiting for you to review the dashboard..."
+                ;;
+
+              OPTIMIZATION_APPROVED|OPTIMIZING|VERIFICATION_PENDING|RUNNING)
+                echo "Optimization or verification is in progress..."
+                ;;
+
+              COMPLETED|COMPLETED_WITHOUT_OPTIMIZATION|VERIFIED|SUCCESS)
+                echo "OASIS pipeline completed successfully."
+                cat oasis-pipeline-status.json
+                exit 0
+                ;;
+
+              FAILED|ERROR|CANCELLED|REJECTED)
+                echo "OASIS pipeline reached failure status."
+                cat oasis-pipeline-status.json
+                exit 1
+                ;;
+
+              *)
+                echo "Unknown or intermediate status: $STATUS"
+                cat oasis-pipeline-status.json
+                ;;
+            esac
+
+            sleep 5
+          done
