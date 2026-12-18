@@ -309,7 +309,7 @@ jobs:
               -o oasis-pipeline-status.json \
               -w '%{http_code}' \
               -H "Authorization: Bearer $OASIS_API_TOKEN" \
-              "$API_URL/api/ci/pipeline/$PIPELINE_ID")
+              "$API_URL/api/ci/runs/$PIPELINE_ID")
 
             if [[ "$HTTP_CODE" != 2* ]]; then
               echo "Status request failed with HTTP $HTTP_CODE"
@@ -323,30 +323,25 @@ jobs:
             echo "Pipeline status: $STATUS"
 
             case "$STATUS" in
-
-              AWAITING_DEVELOPER_DECISION|PENDING_DECISION)
-                echo "Waiting for you to review the dashboard..."
+              REPOSITORY_RECEIVED|CI_CHECKS_COMPLETED|ANALYSIS_RUNNING|ANALYSIS_COMPLETED|AWAITING_DEVELOPER_DECISION)
+                echo "Waiting for analysis or developer decision..."
                 ;;
-
-              OPTIMIZATION_APPROVED|OPTIMIZING|VERIFICATION_PENDING|RUNNING)
+              OPTIMIZATION_APPROVED|OPTIMIZATION_RUNNING|VERIFICATION_RUNNING)
                 echo "Optimization or verification is in progress..."
                 ;;
-
-              COMPLETED|COMPLETED_WITHOUT_OPTIMIZATION|VERIFIED|SUCCESS)
+              COMPLETED|COMPLETED_WITHOUT_OPTIMIZATION)
                 echo "OASIS pipeline completed successfully."
-                cat oasis-pipeline-status.json
                 exit 0
                 ;;
-
-              FAILED|ERROR|CANCELLED|REJECTED)
-                echo "OASIS pipeline reached failure status."
+              ANALYSIS_FAILED|OPTIMIZATION_FAILED)
+                echo "OASIS pipeline failed."
                 cat oasis-pipeline-status.json
                 exit 1
                 ;;
-
               *)
-                echo "Unknown or intermediate status: $STATUS"
+                echo "Unknown status: $STATUS"
                 cat oasis-pipeline-status.json
+                exit 1
                 ;;
             esac
 
